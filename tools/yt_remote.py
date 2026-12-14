@@ -130,18 +130,32 @@ def events(body):
     return ", ".join(names)
 
 
-def skip(verbose=False):
+def skip(verbose=False, trace=False):
     """Send next and wait for the TV to report a different video. Returns (ok, before, after)."""
-    state, sess, body = connect()
+    t0 = time.perf_counter()
+
+    def mark(what):
+        if trace:
+            print(f"  +{(time.perf_counter() - t0) * 1000:5.0f} ms  {what}", flush=True)
+
+    state = load()
+    refresh_token(state)
+    mark("token refreshed")
+    sess, body = bind(state)
+    mark("session bound")
     if verbose:
         print("bound; events:", events(body))
     before = re.search(r'"playlistModified",\{[^}]*"videoId":"([^"]+)"', body)
     before = before.group(1) if before else None
     status, resp = command(state, sess, "next")
+    mark(f"next sent (HTTP {status})")
     if verbose:
         print("next ->", status, resp[:200])
     for name, payload in watch(state, sess, 10):
         vid = re.search(r'"videoId":"([^"]+)"', payload)
+        st = re.search(r'"state":"(-?\d+)"', payload)
+        if name != "noop":
+            mark(name + (f" video={vid.group(1)}" if vid else "") + (f" state={st.group(1)}" if st else ""))
         if name == "nowPlaying" and vid and before is None:
             before = vid.group(1)  # first report replays the current video
         elif name == "nowPlaying" and vid and vid.group(1) != before:
@@ -189,7 +203,7 @@ def serve(port=8790):
             if self.path != "/next":
                 return self.send(404, "text/plain", b"not found")
             try:
-                ok, before, after = skip()
+                ok, before, after = skip(trace=True)
                 result = {"ok": ok, "before": before, "after": after}
             except Exception as e:
                 result = {"ok": False, "error": str(e)[:200]}
