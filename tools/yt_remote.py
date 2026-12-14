@@ -7,6 +7,7 @@ before they are ported to C.
   python3 tools/yt_remote.py pair 123456789012   # code from TV: Settings > Link with TV code
   python3 tools/yt_remote.py next                # skip to the next video
   python3 tools/yt_remote.py status              # print what the TV reports
+  python3 tools/yt_remote.py serve [port]        # big NEXT button at http://127.0.0.1:8790
 """
 import json
 import os
@@ -129,6 +130,76 @@ def events(body):
     return ", ".join(names)
 
 
+def skip(verbose=False):
+    """Send next and wait for the TV to report a different video. Returns (ok, before, after)."""
+    state, sess, body = connect()
+    if verbose:
+        print("bound; events:", events(body))
+    before = re.search(r'"playlistModified",\{[^}]*"videoId":"([^"]+)"', body)
+    before = before.group(1) if before else None
+    status, resp = command(state, sess, "next")
+    if verbose:
+        print("next ->", status, resp[:200])
+    for name, payload in watch(state, sess, 10):
+        vid = re.search(r'"videoId":"([^"]+)"', payload)
+        if name == "nowPlaying" and vid and before is None:
+            before = vid.group(1)  # first report replays the current video
+        elif name == "nowPlaying" and vid and vid.group(1) != before:
+            return True, before, vid.group(1)
+    return False, before, None
+
+
+PAGE = b"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Smash Button</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;
+background:#111;color:#ddd;font:18px -apple-system,system-ui,sans-serif}
+button{width:240px;height:240px;border-radius:50%;border:0;background:#d22;color:#fff;font-family:inherit;font-size:32px;font-weight:700;
+box-shadow:0 12px 0 #811,0 16px 30px #000;cursor:pointer}
+button:active{transform:translateY(10px);box-shadow:0 2px 0 #811,0 4px 10px #000}
+button:disabled{background:#933;cursor:wait}
+#msg{margin-top:40px;min-height:1.5em}
+</style></head><body>
+<button id="b">NEXT</button><div id="msg">Press to skip the video on the TV</div>
+<script>
+const b=document.getElementById("b"),msg=document.getElementById("msg");
+b.onclick=async()=>{b.disabled=true;msg.textContent="Skipping...";
+ try{const r=await (await fetch("/next",{method:"POST"})).json();
+  msg.textContent=r.ok?"Skipped \u2714":r.error?"Error: "+r.error:"TV didn\u2019t skip - press again";}
+ catch(e){msg.textContent="Server not reachable";}
+ b.disabled=false;};
+</script></body></html>"""
+
+
+def serve(port=8790):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def send(self, code, ctype, data):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self.send(200, "text/html; charset=utf-8", PAGE)
+
+        def do_POST(self):
+            if self.path != "/next":
+                return self.send(404, "text/plain", b"not found")
+            try:
+                ok, before, after = skip()
+                result = {"ok": ok, "before": before, "after": after}
+            except Exception as e:
+                result = {"ok": False, "error": str(e)[:200]}
+            print("press ->", result, flush=True)
+            self.send(200, "application/json", json.dumps(result).encode())
+
+    print(f"Smash button at http://127.0.0.1:{port}  (Ctrl-C to stop)", flush=True)
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
@@ -142,21 +213,14 @@ def main():
         for m in re.finditer(r'\["(nowPlaying|onStateChange|loungeStatus)",(\{.*?\})\]', body):
             print(m.group(1), m.group(2)[:400])
     elif what == "next":
-        state, sess, body = connect()
-        print("bound; events:", events(body))
-        before = re.search(r'"playlistModified",\{[^}]*"videoId":"([^"]+)"', body)
-        before = before.group(1) if before else None
-        status, resp = command(state, sess, "next")
-        print("next ->", status, resp[:200])
-        for name, payload in watch(state, sess, 10):
-            vid = re.search(r'"videoId":"([^"]+)"', payload)
-            if name == "nowPlaying" and vid and before is None:
-                before = vid.group(1)  # first report replays the current video
-            elif name == "nowPlaying" and vid and vid.group(1) != before:
-                print(f"SKIPPED: {before} -> {vid.group(1)}")
-                return
-        print(f"NOT SKIPPED: still on {before} after 10 s")
-        sys.exit(1)
+        ok, before, after = skip(verbose=True)
+        if ok:
+            print(f"SKIPPED: {before} -> {after}")
+        else:
+            print(f"NOT SKIPPED: still on {before} after 10 s")
+            sys.exit(1)
+    elif what == "serve":
+        serve(int(sys.argv[2]) if len(sys.argv) > 2 else 8790)
     else:
         print(__doc__)
 
