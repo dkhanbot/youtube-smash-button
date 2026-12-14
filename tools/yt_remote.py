@@ -11,6 +11,7 @@ before they are ported to C.
 """
 import json
 import os
+import queue
 import re
 import socket
 import sys
@@ -101,22 +102,49 @@ def command(state, sess, cmd, **params):
 
 
 def watch(state, sess, seconds):
-    """Long-poll the session and yield (event, payload) pairs for up to `seconds`."""
+    """Long-poll the session and yield (event, args) for up to `seconds`, plus ("tick", {}) about
+    every 0.25 s when nothing arrives, so the caller can act on time. args is the event's dict."""
     url = f"{API}/bc/bind?" + urllib.parse.urlencode({
         "SID": sess["sid"], "gsessionid": sess["gsid"], "RID": "rpc", "VER": 8, "CVER": 1,
         "AID": sess["aid"], "loungeIdToken": state["lounge_token"], "TYPE": "xmlhttp", "CI": 0,
     })
+    q = queue.Queue()
+    resp = urllib.request.urlopen(url, timeout=30)
+
+    def reader():  # the stream is length-prefixed JSON chunks: "<len>\n[[aid,[name,args]],...]"
+        buf = ""
+        try:
+            while True:
+                chunk = resp.read1(8192).decode("utf-8", "replace")
+                if not chunk:
+                    break
+                buf += chunk
+                while True:
+                    m = re.match(r"\s*(\d+)\n", buf)
+                    if not m or len(buf) < m.end() + int(m.group(1)):
+                        break
+                    body, buf = buf[m.end():m.end() + int(m.group(1))], buf[m.end() + int(m.group(1)):]
+                    for aid, ev in json.loads(body):
+                        sess["aid"] = max(sess["aid"], aid)
+                        q.put((ev[0], ev[1] if len(ev) > 1 and isinstance(ev[1], dict) else {}))
+        except Exception:
+            pass
+        q.put(None)
+
+    threading.Thread(target=reader, daemon=True).start()
     end = time.time() + seconds
     try:
-        with urllib.request.urlopen(url, timeout=seconds) as r:
-            while time.time() < end:
-                chunk = r.read1(4096).decode("utf-8", "replace")
-                if not chunk:
-                    return
-                for m in re.finditer(r'\["(\w+)",?(\{.*?\})?\]\]', chunk, re.S):
-                    yield m.group(1), m.group(2) or ""
-    except (socket.timeout, TimeoutError):
-        return
+        while time.time() < end:
+            try:
+                item = q.get(timeout=min(0.25, max(0.01, end - time.time())))
+            except queue.Empty:
+                yield "tick", {}
+                continue
+            if item is None:
+                return
+            yield item
+    finally:
+        resp.close()
 
 
 def connect():
@@ -131,41 +159,70 @@ def events(body):
     return ", ".join(names)
 
 
-LOCKOUT = 5  # seconds: a press is ignored until the TV reports the new video or this passes
+LOCKOUT = 5  # seconds: presses are ignored until the TV confirms the skip or this passes
 
 
 def skip(verbose=False, trace=False, timeout=LOCKOUT):
-    """Send next and wait (until `timeout` s after the press) for the TV to report a different
-    video. Returns (ok, before, after)."""
+    """One smash: skip the ad if one is playing (waiting for its Skip button if needed), otherwise
+    skip to the next video. Waits until the TV confirms or `timeout` s after the press.
+    Returns a dict: ok, action ("next" / "skipAd" / None), before, after, message."""
     t0 = time.perf_counter()
 
     def mark(what):
-        if trace:
+        if trace or verbose:
             print(f"  +{(time.perf_counter() - t0) * 1000:5.0f} ms  {what}", flush=True)
+
+    def send(cmd):
+        status, _ = command(state, sess, cmd)
+        mark(f"{cmd} sent (HTTP {status})")
+        return cmd
 
     state = load()
     refresh_token(state)
     mark("token refreshed")
     sess, body = bind(state)
     mark("session bound")
-    if verbose:
-        print("bound; events:", events(body))
-    before = re.search(r'"playlistModified",\{[^}]*"videoId":"([^"]+)"', body)
-    before = before.group(1) if before else None
-    status, resp = command(state, sess, "next")
-    mark(f"next sent (HTTP {status})")
-    if verbose:
-        print("next ->", status, resp[:200])
-    for name, payload in watch(state, sess, max(0.5, timeout - (time.perf_counter() - t0))):
-        vid = re.search(r'"videoId":"([^"]+)"', payload)
-        st = re.search(r'"state":"(-?\d+)"', payload)
-        if name != "noop":
-            mark(name + (f" video={vid.group(1)}" if vid else "") + (f" state={st.group(1)}" if st else ""))
-        if name == "nowPlaying" and vid and before is None:
-            before = vid.group(1)  # first report replays the current video
-        elif name == "nowPlaying" and vid and vid.group(1) != before:
-            return True, before, vid.group(1)
-    return False, before, None
+    m = re.search(r'"playlistModified",\{[^}]*"videoId":"([^"]+)"', body)
+    before = m.group(1) if m else None
+    result = {"ok": False, "action": None, "before": before, "after": None}
+    seen_now_playing = False
+    in_ad = False
+    action = None  # what we sent
+
+    for name, a in watch(state, sess, max(0.5, timeout - (time.perf_counter() - t0))):
+        if name not in ("tick", "noop"):
+            mark(name + "".join(f" {k}={a[k]}" for k in
+                                ("videoId", "state", "adState", "isSkippable", "isSkipEnabled") if k in a))
+        if name == "nowPlaying" and not seen_now_playing and action is None:
+            # The first report replays what is on screen now (unless the fallback already sent
+            # "next": then a late report is compared against `before` below, never re-sent).
+            seen_now_playing = True
+            before = result["before"] = a.get("videoId", before)
+            in_ad = a.get("adState") not in (None, "0", "1082")
+            if not in_ad:
+                action = send("next")
+        elif name == "adPlaying" and action is None:
+            in_ad = True
+            if a.get("isSkippable") == "false":
+                result["message"] = "Unskippable ad"
+                return result
+            if a.get("isSkipEnabled") == "true":
+                action = send("skipAd")
+        elif name == "onAdStateChange" and action is None and a.get("isSkipEnabled") == "true":
+            action = send("skipAd")
+        elif name == "onAdStateChange" and action == "skipAd" and a.get("adState") in ("0", "1082"):
+            result.update(ok=True, action=action, message="Ad skipped")
+            return result
+        elif name == "nowPlaying" and action == "next" and a.get("videoId") not in (None, before):
+            result.update(ok=True, action=action, after=a["videoId"], message="Skipped")
+            return result
+        elif name == "tick" and not seen_now_playing and action is None \
+                and time.perf_counter() - t0 > 2:
+            action = send("next")  # the TV never replayed its state; fall back to a plain skip
+    result["action"] = action
+    result["message"] = ("Skip button didn't appear in time - press again" if in_ad and action is None
+                         else "TV didn't confirm - press again")
+    return result
 
 
 PAGE = b"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Smash Button</title>
@@ -184,7 +241,7 @@ button:disabled{background:#933;cursor:wait}
 const b=document.getElementById("b"),msg=document.getElementById("msg");
 b.onclick=async()=>{b.disabled=true;msg.textContent="Skipping...";
  try{const r=await (await fetch("/next",{method:"POST"})).json();
-  msg.textContent=r.busy?"Still skipping - press ignored":r.ok?"Skipped \u2714":r.error?"Error: "+r.error:"TV didn\u2019t skip - press again";}
+  msg.textContent=r.busy?"Still skipping - press ignored":r.error?"Error: "+r.error:r.message+(r.ok?" \u2714":"");}
  catch(e){msg.textContent="Server not reachable";}
  b.disabled=false;};
 </script></body></html>"""
@@ -214,8 +271,7 @@ def serve(port=8790):
                 print("press -> ignored (skip still in flight)", flush=True)
                 return self.send(200, "application/json", json.dumps(result).encode())
             try:
-                ok, before, after = skip(trace=True)
-                result = {"ok": ok, "before": before, "after": after}
+                result = skip(trace=True)
             except Exception as e:
                 result = {"ok": False, "error": str(e)[:200]}
             finally:
@@ -240,11 +296,9 @@ def main():
         for m in re.finditer(r'\["(nowPlaying|onStateChange|loungeStatus)",(\{.*?\})\]', body):
             print(m.group(1), m.group(2)[:400])
     elif what == "next":
-        ok, before, after = skip(verbose=True)
-        if ok:
-            print(f"SKIPPED: {before} -> {after}")
-        else:
-            print(f"NOT SKIPPED: still on {before} after {LOCKOUT} s")
+        r = skip(verbose=True)
+        print(("OK: " if r["ok"] else "NOT DONE: ") + r["message"], f"({r['before']} -> {r['after']})")
+        if not r["ok"]:
             sys.exit(1)
     elif what == "serve":
         serve(int(sys.argv[2]) if len(sys.argv) > 2 else 8790)
