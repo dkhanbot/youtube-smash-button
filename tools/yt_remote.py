@@ -14,6 +14,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -130,8 +131,12 @@ def events(body):
     return ", ".join(names)
 
 
-def skip(verbose=False, trace=False):
-    """Send next and wait for the TV to report a different video. Returns (ok, before, after)."""
+LOCKOUT = 5  # seconds: a press is ignored until the TV reports the new video or this passes
+
+
+def skip(verbose=False, trace=False, timeout=LOCKOUT):
+    """Send next and wait (until `timeout` s after the press) for the TV to report a different
+    video. Returns (ok, before, after)."""
     t0 = time.perf_counter()
 
     def mark(what):
@@ -151,7 +156,7 @@ def skip(verbose=False, trace=False):
     mark(f"next sent (HTTP {status})")
     if verbose:
         print("next ->", status, resp[:200])
-    for name, payload in watch(state, sess, 10):
+    for name, payload in watch(state, sess, max(0.5, timeout - (time.perf_counter() - t0))):
         vid = re.search(r'"videoId":"([^"]+)"', payload)
         st = re.search(r'"state":"(-?\d+)"', payload)
         if name != "noop":
@@ -179,7 +184,7 @@ button:disabled{background:#933;cursor:wait}
 const b=document.getElementById("b"),msg=document.getElementById("msg");
 b.onclick=async()=>{b.disabled=true;msg.textContent="Skipping...";
  try{const r=await (await fetch("/next",{method:"POST"})).json();
-  msg.textContent=r.ok?"Skipped \u2714":r.error?"Error: "+r.error:"TV didn\u2019t skip - press again";}
+  msg.textContent=r.busy?"Still skipping - press ignored":r.ok?"Skipped \u2714":r.error?"Error: "+r.error:"TV didn\u2019t skip - press again";}
  catch(e){msg.textContent="Server not reachable";}
  b.disabled=false;};
 </script></body></html>"""
@@ -187,6 +192,8 @@ b.onclick=async()=>{b.disabled=true;msg.textContent="Skipping...";
 
 def serve(port=8790):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    armed = threading.Lock()  # held while a skip is in flight; extra presses are dropped
 
     class Handler(BaseHTTPRequestHandler):
         def send(self, code, ctype, data):
@@ -202,11 +209,17 @@ def serve(port=8790):
         def do_POST(self):
             if self.path != "/next":
                 return self.send(404, "text/plain", b"not found")
+            if not armed.acquire(blocking=False):
+                result = {"ok": False, "busy": True}
+                print("press -> ignored (skip still in flight)", flush=True)
+                return self.send(200, "application/json", json.dumps(result).encode())
             try:
                 ok, before, after = skip(trace=True)
                 result = {"ok": ok, "before": before, "after": after}
             except Exception as e:
                 result = {"ok": False, "error": str(e)[:200]}
+            finally:
+                armed.release()
             print("press ->", result, flush=True)
             self.send(200, "application/json", json.dumps(result).encode())
 
@@ -231,7 +244,7 @@ def main():
         if ok:
             print(f"SKIPPED: {before} -> {after}")
         else:
-            print(f"NOT SKIPPED: still on {before} after 10 s")
+            print(f"NOT SKIPPED: still on {before} after {LOCKOUT} s")
             sys.exit(1)
     elif what == "serve":
         serve(int(sys.argv[2]) if len(sys.argv) > 2 else 8790)
