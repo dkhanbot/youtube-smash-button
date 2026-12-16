@@ -6,6 +6,7 @@
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lounge.h"
@@ -41,7 +42,9 @@ int battery_mv(void)
     adc_cali_create_scheme_curve_fitting(&cal, &cali);
 
     gpio_set_level(PIN_BAT_EN, 1);  // connect the divider only while measuring
-    vTaskDelay(pdMS_TO_TICKS(5));
+    // Let the sense switch and divider settle. Measured on the board: 0 ms reads ~0.4 V, 2 ms+
+    // reads the true voltage. (vTaskDelay(5 ms) was 0 ticks at the 100 Hz tick: the old bug.)
+    esp_rom_delay_us(10 * 1000);
     int sum = 0, n = 0;
     for (int i = 0; i < 16; i++) {
         int raw, mv;
@@ -94,3 +97,4 @@ bool ntfy_send(const char *title, const char *message)
     ESP_LOGI(TAG, "ntfy '%s' -> HTTP %d", title, st);
     return st == 200;
 }
+
