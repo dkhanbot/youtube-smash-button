@@ -5,6 +5,7 @@
 
 // Pins (XIAO label -> ESP32-C5 GPIO, per Seeed's pin map)
 #define PIN_BUTTON        1    // D0: button to GND, 4.7k pull-up to 3V3. Deep-sleep wake pin.
+#define HAS_LED           0    // 1 = red low-battery LED fitted on D2 (blinks when low)
 #define PIN_LED           25   // D2: red low-battery LED via 330R-1k to GND (active high)
 #define PIN_USER_LED      27   // onboard user LED, active low (debug feedback only)
 #define PIN_BAT_ADC       6    // battery sense, behind a 1:2 divider

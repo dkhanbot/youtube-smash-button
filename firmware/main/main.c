@@ -117,7 +117,9 @@ static void deep_sleep(bool blink_timer)
 }
 
 static bool batt_present(int mv) { return mv > BATT_ABSENT_MV; }
-static bool batt_low(int mv) { return batt_present(mv) && mv < BATT_BLINK_MV; }
+// "Low" here means: blink the LED. Without an LED, never wake just to blink (it would only
+// drain the battery); the phone alerts cover low battery instead.
+static bool batt_low(int mv) { return HAS_LED && batt_present(mv) && mv < BATT_BLINK_MV; }
 
 // ---- the smash ----------------------------------------------------------------------------
 
@@ -212,7 +214,7 @@ static void battery_check(void)
     }
     if (mv < BATT_CUTOFF_MV) {
         ESP_LOGW(TAG, "battery %d mV: cut-off", mv);
-        deep_sleep(true);
+        deep_sleep(HAS_LED);
     }
 }
 
@@ -264,7 +266,7 @@ void app_main(void)
             led_flash(BLINK_ON_MS * 3);
             vTaskDelay(pdMS_TO_TICKS(200));
         }
-        deep_sleep(true);
+        deep_sleep(HAS_LED);
     }
 
     // A press woke us (or power-on). Holding it for 10 s means "setup mode".
