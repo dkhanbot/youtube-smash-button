@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_pm.h"
+#include "esp_system.h"
 #include "esp_private/esp_clk.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
@@ -121,6 +122,13 @@ static bool batt_present(int mv) { return mv > BATT_ABSENT_MV; }
 // drain the battery); the phone alerts cover low battery instead.
 static bool batt_low(int mv) { return HAS_LED && batt_present(mv) && mv < BATT_BLINK_MV; }
 
+static void batt_text(char *out, size_t size)
+{
+    int mv = s_batt_mv;
+    if (batt_present(mv)) snprintf(out, size, "%d%% (%.2f V)", battery_percent(mv), mv / 1000.0);
+    else snprintf(out, size, "no battery (USB power), reads %.2f V", mv / 1000.0);
+}
+
 // ---- the smash ----------------------------------------------------------------------------
 
 typedef enum { R_SKIPPED, R_AD_SKIPPED, R_UNSKIPPABLE, R_SKIP_NOT_READY, R_NO_CONFIRM, R_OFFLINE } result_t;
@@ -180,9 +188,7 @@ void app_status_json(char *out, size_t size)
 {
     char ip[20], batt[48], now[160];
     wifi_ip(ip, sizeof(ip));
-    int mv = s_batt_mv;
-    if (batt_present(mv)) snprintf(batt, sizeof(batt), "%d%% (%.2f V)", battery_percent(mv), mv / 1000.0);
-    else snprintf(batt, sizeof(batt), "no battery (USB power), reads %.2f V", mv / 1000.0);
+    batt_text(batt, sizeof(batt));
     tv_state_t st = {0};
     if (lounge_events()) lounge_get_state(&st);
     snprintf(now, sizeof(now), "%s%s | last press: %s",
@@ -309,6 +315,16 @@ void app_main(void)
     battery_check();
 
     if (pressed) do_press(15000);  // the press that woke us: allow time to connect
+    {
+        // Phone notice that it's awake (after the waking press, so it never delays a skip)
+        char b[48], m[128];
+        batt_text(b, sizeof(b));
+        const char *why = cause == ESP_SLEEP_WAKEUP_GPIO ? "Woke up from a button press"
+                        : esp_reset_reason() == ESP_RST_SW ? "Restarted (firmware update)"
+                        : "Powered on";
+        snprintf(m, sizeof(m), "%s. Battery %s.", why, b);
+        ntfy_send("Smash Button awake", m);
+    }
 
     int64_t last_press = now_ms(), last_batt = now_ms(), last_blink = 0;
     for (;;) {
@@ -328,6 +344,13 @@ void app_main(void)
         }
         int64_t idle_since = last_press;
         if (web_last_activity_us() / 1000 > idle_since) idle_since = web_last_activity_us() / 1000;
-        if (t - idle_since > IDLE_SLEEP_MS && !web_busy()) deep_sleep(batt_low(s_batt_mv));
+        if (t - idle_since > IDLE_SLEEP_MS && !web_busy()) {
+            char b[48], m[128];
+            batt_text(b, sizeof(b));
+            snprintf(m, sizeof(m), "No presses for %d minutes. Battery %s. Press the button to wake it.",
+                     IDLE_SLEEP_MS / 60000, b);
+            ntfy_send("Smash Button asleep", m);
+            deep_sleep(batt_low(s_batt_mv));
+        }
     }
 }

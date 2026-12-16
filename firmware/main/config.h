@@ -1,7 +1,7 @@
 // Pins and tuning for the smash button. Board: Seeed XIAO ESP32-C5.
 #pragma once
 
-#define FW_VERSION        "0.1.4"
+#define FW_VERSION        "0.1.5"
 #define HOSTNAME          "smash-button"   // http://smash-button.local, and the name the router sees
 
 // Pins (XIAO label -> ESP32-C5 GPIO, per Seeed's pin map)
