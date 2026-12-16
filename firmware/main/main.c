@@ -301,6 +301,7 @@ void app_main(void)
         deep_sleep(batt_low(mv));
     }
     esp_ota_mark_app_valid_cancel_rollback();  // Wi-Fi works, so updates can reach us again
+    wifi_start_mdns();
     lounge_start();
     web_start(false);
     button_start_interrupts();

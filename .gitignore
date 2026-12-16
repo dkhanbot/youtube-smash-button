@@ -3,3 +3,4 @@ sdkconfig
 build/
 firmware/build/
 firmware/sdkconfig.old
+firmware/managed_components/

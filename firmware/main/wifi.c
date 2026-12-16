@@ -5,6 +5,8 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "config.h"
+#include "mdns.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 
@@ -19,6 +21,10 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(s_ev, GOT_IP);
         if (s_keep_connected) esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        // An IPv6 link-local address lets mDNS answer the AAAA query too. Without one the Mac
+        // waits ~5 s for that answer before opening http://smash-button.local.
+        esp_netif_create_ip6_linklocal(s_sta);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(s_ev, GOT_IP);
     }
@@ -30,6 +36,7 @@ void wifi_init(void)
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     s_sta = esp_netif_create_default_wifi_sta();
+    esp_netif_set_hostname(s_sta, HOSTNAME);  // the name the router's DHCP list shows
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));  // our own settings live in NVS
@@ -138,4 +145,19 @@ void wifi_stop(void)
     s_keep_connected = false;
     if (s_started) esp_wifi_stop();
     s_started = false;
+}
+
+void wifi_start_mdns(void)
+{
+    static bool started;
+    if (started) return;
+    if (mdns_init() != ESP_OK) {
+        ESP_LOGW(TAG, "mDNS failed to start");
+        return;
+    }
+    mdns_hostname_set(HOSTNAME);
+    mdns_instance_name_set("Smash Button");
+    mdns_service_add("Smash Button", "_http", "_tcp", 80, NULL, 0);
+    started = true;
+    ESP_LOGI(TAG, "reachable as http://%s.local", HOSTNAME);
 }
