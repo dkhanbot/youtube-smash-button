@@ -1,7 +1,7 @@
 // Pins and tuning for the smash button. Board: Seeed XIAO ESP32-C5.
 #pragma once
 
-#define FW_VERSION        "0.1.0"
+#define FW_VERSION        "0.1.1"
 
 // Pins (XIAO label -> ESP32-C5 GPIO, per Seeed's pin map)
 #define PIN_BUTTON        1    // D0: button to GND, 4.7k pull-up to 3V3. Deep-sleep wake pin.

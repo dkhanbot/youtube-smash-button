@@ -182,7 +182,7 @@ void app_status_json(char *out, size_t size)
     wifi_ip(ip, sizeof(ip));
     int mv = s_batt_mv;
     if (batt_present(mv)) snprintf(batt, sizeof(batt), "%d%% (%.2f V)", battery_percent(mv), mv / 1000.0);
-    else snprintf(batt, sizeof(batt), "no battery (USB power)");
+    else snprintf(batt, sizeof(batt), "no battery (USB power), reads %.2f V", mv / 1000.0);
     tv_state_t st = {0};
     if (lounge_events()) lounge_get_state(&st);
     snprintf(now, sizeof(now), "%s%s | last press: %s",
