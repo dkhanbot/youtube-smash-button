@@ -69,22 +69,31 @@ static const char STATUS_PAGE[] =
     "<button class=big id=smash>SMASH</button><div id=msg></div>"
     "<h2>Link a TV</h2><small>On the TV: YouTube &rarr; Settings &rarr; Link with TV code.</small>"
     "<input id=code inputmode=numeric placeholder='123 456 789 012'><button id=pair>Link</button>"
+    "<h2>Timers</h2><small>Sleep after this many minutes without a press (1-240):</small>"
+    "<input id=sleepm type=number min=1 max=240>"
+    "<small>At least this many seconds between skips (0 = as soon as the TV confirms; up to 60):</small>"
+    "<input id=lock type=number min=0 max=60><button id=savetm>Save</button>"
     "<h2>Phone alerts (ntfy topic)</h2><input id=ntfy autocapitalize=off>"
     "<button id=savent>Save</button><button id=test>Send test alert</button>"
     "<h2>Firmware update</h2><input type=file id=fw accept=.bin><button id=up>Upload</button>"
-    "<p><small>The button sleeps 30 minutes after its last press. Press it to wake it before using "
+    "<p><small>The button sleeps after its last press (see Timers). Press it to wake it before using "
     "this page. Changing Wi-Fi: hold the button 10 seconds to start setup.</small></p>"
     "<script>"
     "const $=id=>document.getElementById(id),msg=t=>$('msg').textContent=t;"
     "const post=(u,b)=>fetch(u,{method:'POST',body:b}).then(r=>r.json());"
     "async function load(){const s=await (await fetch('/status')).json();"
-    "const rows={Battery:s.battery,TV:s.tv,'Now':s.now,'Wi-Fi':s.wifi,Firmware:s.version};"
+    "const rows={Battery:s.battery,TV:s.tv,'Now':s.now,'Wi-Fi':s.wifi,Signal:s.signal,Firmware:s.version};"
     "$('st').innerHTML=Object.entries(rows).map(([k,v])=>`<tr><td>${k}</td><td>${v}</td></tr>`).join('');"
-    "if(document.activeElement!==$('ntfy'))$('ntfy').value=s.ntfy}"
+    "if(document.activeElement!==$('ntfy'))$('ntfy').value=s.ntfy;"
+    "for(const[id,v]of[['sleepm',s.sleep_min],['lock',s.lockout_s]])"
+    "if(document.activeElement!==$(id)&&!$(id).dataset.edited)$(id).value=v}"
+    "for(const id of['sleepm','lock'])$(id).oninput=()=>$(id).dataset.edited=1;"
     "load();setInterval(load,3000);"
     "$('smash').onclick=async()=>{msg('Smashing...');msg((await post('/smash','')).msg)};"
     "$('pair').onclick=async()=>{msg('Linking...');msg((await post('/pair',new URLSearchParams({code:$('code').value}))).msg)};"
     "$('savent').onclick=async()=>{msg((await post('/ntfy',new URLSearchParams({topic:$('ntfy').value}))).msg)};"
+    "$('savetm').onclick=async()=>{const r=await post('/timers',new URLSearchParams({sleep:$('sleepm').value,lock:$('lock').value}));"
+    "delete $('sleepm').dataset.edited;delete $('lock').dataset.edited;msg(r.msg);load()};"
     "$('test').onclick=async()=>{msg((await post('/ntfytest','')).msg)};"
     "$('up').onclick=async()=>{const f=$('fw').files[0];if(!f)return;msg('Uploading '+f.size+' bytes...');"
     "try{msg((await post('/update',f)).msg)}catch(e){msg('Upload failed: '+e)}};"
@@ -297,6 +306,29 @@ static esp_err_t ntfy_post(httpd_req_t *req)
     return send_json_msg(req, true, g_settings.ntfy_topic[0] ? "Saved." : "Phone alerts turned off.");
 }
 
+static esp_err_t timers_post(httpd_req_t *req)
+{
+    touch();
+    char *b = read_body(req, 128);
+    if (!b) return send_json_msg(req, false, "Bad request");
+    char sl[8] = "", lk[8] = "";
+    form_get(b, "sleep", sl, sizeof(sl));
+    form_get(b, "lock", lk, sizeof(lk));
+    free(b);
+    char *e1, *e2;
+    long s = strtol(sl, &e1, 10), l = strtol(lk, &e2, 10);
+    if (!sl[0] || *e1 || s < 1 || s > SLEEP_MIN_MAX || !lk[0] || *e2 || l < 0 || l > LOCKOUT_S_MAX)
+        return send_json_msg(req, false, "Sleep must be 1-240 minutes and the lockout 0-60 seconds.");
+    g_settings.sleep_min = (uint16_t)s;
+    g_settings.lockout_s = (uint16_t)l;
+    settings_save();
+    char m[120];
+    if (l == 0) snprintf(m, sizeof(m), "Saved: sleeps after %ld min; next skip as soon as the TV confirms.", s);
+    else snprintf(m, sizeof(m), "Saved: sleeps after %ld min; at least %ld second%s between skips.", s, l,
+                  l == 1 ? "" : "s");
+    return send_json_msg(req, true, m);
+}
+
 static esp_err_t ntfytest_post(httpd_req_t *req)
 {
     touch();
@@ -425,6 +457,7 @@ void web_start(bool setup_mode)
         {.uri = "/pair", .method = HTTP_POST, .handler = pair_post},
         {.uri = "/ntfy", .method = HTTP_POST, .handler = ntfy_post},
         {.uri = "/ntfytest", .method = HTTP_POST, .handler = ntfytest_post},
+        {.uri = "/timers", .method = HTTP_POST, .handler = timers_post},
         {.uri = "/smash", .method = HTTP_POST, .handler = smash_post},
         {.uri = "/update", .method = HTTP_POST, .handler = update_post},
     };

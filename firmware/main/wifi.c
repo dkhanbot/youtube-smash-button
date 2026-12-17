@@ -161,3 +161,15 @@ void wifi_start_mdns(void)
     started = true;
     ESP_LOGI(TAG, "reachable as http://%s.local", HOSTNAME);
 }
+
+void wifi_signal(char *out, size_t size)
+{
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        snprintf(out, size, "not connected");
+        return;
+    }
+    const char *q = ap.rssi >= -60 ? "strong" : ap.rssi >= -70 ? "good" : ap.rssi >= -80 ? "weak" : "very weak";
+    snprintf(out, size, "%d dBm, %s (%s GHz, channel %d)", ap.rssi, q, ap.primary > 14 ? "5" : "2.4",
+             ap.primary);
+}

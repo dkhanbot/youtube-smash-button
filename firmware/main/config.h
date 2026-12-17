@@ -1,7 +1,7 @@
 // Pins and tuning for the smash button. Board: Seeed XIAO ESP32-C5.
 #pragma once
 
-#define FW_VERSION        "0.1.7"
+#define FW_VERSION        "0.1.8"
 #define HOSTNAME          "smash-button"   // http://smash-button.local, and the name the router sees
 
 // Pins (XIAO label -> ESP32-C5 GPIO, per Seeed's pin map)
@@ -13,9 +13,8 @@
 #define PIN_BAT_EN        26   // turns the battery-sense switch on (high)
 
 // Behaviour
-#define LOCKOUT_MS        5000             // ignore presses until the TV confirms or this passes
+#define LOCKOUT_MS        5000             // longest wait for the TV to confirm (and for an ad's Skip)
 #define STATE_WAIT_MS     2000             // after waking, wait this long for the TV's state
-#define IDLE_SLEEP_MS     (30 * 60 * 1000) // deep sleep after this long without a press
 #define WIFI_GIVE_UP_MS   30000            // no Wi-Fi for this long after waking: sleep again
 
 // Battery (millivolts at the cell)

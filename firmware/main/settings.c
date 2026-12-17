@@ -30,8 +30,12 @@ void settings_load(void)
         get_str(h, "sname", g_settings.screen_name, sizeof(g_settings.screen_name));
         get_str(h, "remote", g_settings.remote_id, sizeof(g_settings.remote_id));
         get_str(h, "ntfy", g_settings.ntfy_topic, sizeof(g_settings.ntfy_topic));
+        nvs_get_u16(h, "sleepmin", &g_settings.sleep_min);
+        nvs_get_u16(h, "lockout", &g_settings.lockout_s);
         nvs_close(h);
     }
+    if (g_settings.sleep_min < 1 || g_settings.sleep_min > SLEEP_MIN_MAX) g_settings.sleep_min = SLEEP_MIN_DEFAULT;
+    if (g_settings.lockout_s > LOCKOUT_S_MAX) g_settings.lockout_s = 0;
     bool changed = false;
     if (!g_settings.remote_id[0]) {  // UUID v4 shape, like the phone app uses
         char hex[33];
@@ -63,6 +67,8 @@ void settings_save(void)
     nvs_set_str(h, "sname", g_settings.screen_name);
     nvs_set_str(h, "remote", g_settings.remote_id);
     nvs_set_str(h, "ntfy", g_settings.ntfy_topic);
+    nvs_set_u16(h, "sleepmin", g_settings.sleep_min);
+    nvs_set_u16(h, "lockout", g_settings.lockout_s);
     nvs_commit(h);
     nvs_close(h);
 }

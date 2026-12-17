@@ -2,7 +2,7 @@
 //
 // Life cycle (battery powered):
 //   deep sleep --press--> wake, join Wi-Fi, bind a YouTube session, do the press
-//   awake: presses are instant; after IDLE_SLEEP_MS without one, deep sleep again
+//   awake: presses are instant; after the sleep timer (status page) without one, deep sleep again
 //   low battery: the red LED flashes (the chip wakes briefly every few seconds to flash it)
 //   hold the button 10 s (or no settings yet): setup mode with its own Wi-Fi network
 #include <stdio.h>
@@ -179,6 +179,8 @@ static void do_press(int connect_wait_ms)
     snprintf(s_last_result, sizeof(s_last_result), "%s (%lld ms)", result_name(r), now_ms() - t0);
     ESP_LOGI(TAG, "press: %s", s_last_result);
     if (r == R_SKIPPED || r == R_AD_SKIPPED) user_led_flash(80);
+    int64_t min_end = t0 + g_settings.lockout_s * 1000LL;  // the lockout set on the status page
+    while (now_ms() < min_end) vTaskDelay(pdMS_TO_TICKS(100));
     xQueueReset(s_press_q);  // presses during the lockout don't count
     s_armed = true;
 }
@@ -187,8 +189,9 @@ static void do_press(int connect_wait_ms)
 
 void app_status_json(char *out, size_t size)
 {
-    char ip[20], batt[48], now[160];
+    char ip[20], batt[48], now[160], sig[48];
     wifi_ip(ip, sizeof(ip));
+    wifi_signal(sig, sizeof(sig));
     batt_text(batt, sizeof(batt));
     tv_state_t st = {0};
     if (lounge_events()) lounge_get_state(&st);
@@ -198,12 +201,14 @@ void app_status_json(char *out, size_t size)
     snprintf(out, size,
              "{\"version\":\"%s\",\"battery\":\"%s\",\"tv\":\"%s\",\"now\":\"%s\","
              "\"wifi\":\"%s (%s)\",\"ntfy\":\"%s\","
-             "\"memory\":\"%u KB free (biggest %u KB), PSRAM %u KB free\"}",
+             "\"memory\":\"%u KB free (biggest %u KB), PSRAM %u KB free\","
+             "\"signal\":\"%s\",\"sleep_min\":%u,\"lockout_s\":%u}",
              FW_VERSION, batt, g_settings.screen_id[0] ? g_settings.screen_name : "not linked", now,
              g_settings.wifi_ssid, ip, g_settings.ntfy_topic,
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
              (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+             sig, g_settings.sleep_min, g_settings.lockout_s);
 }
 
 // ---- battery checks while awake -----------------------------------------------------------
@@ -349,11 +354,11 @@ void app_main(void)
         }
         int64_t idle_since = last_press;
         if (web_last_activity_us() / 1000 > idle_since) idle_since = web_last_activity_us() / 1000;
-        if (t - idle_since > IDLE_SLEEP_MS && !web_busy()) {
+        if (t - idle_since > g_settings.sleep_min * 60000LL && !web_busy()) {
             char b[48], m[128];
             batt_text(b, sizeof(b));
             snprintf(m, sizeof(m), "No presses for %d minutes. Battery %s. Press the button to wake it.",
-                     IDLE_SLEEP_MS / 60000, b);
+                     g_settings.sleep_min, b);
             ntfy_send("Smash Button asleep", m);
             deep_sleep(batt_low(s_batt_mv));
         }
