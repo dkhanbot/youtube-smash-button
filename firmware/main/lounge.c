@@ -6,6 +6,7 @@
 #include <string.h>
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "freertos/semphr.h"
@@ -51,6 +52,20 @@ static size_t url_encode(char *dst, size_t size, const char *src)
     return o;
 }
 
+static char s_https_err[160];
+
+// Remember why the last HTTPS request failed, with memory figures (for the status page)
+static void https_note_error(const char *step, esp_err_t err, int sock_errno)
+{
+    snprintf(s_https_err, sizeof(s_https_err), "%s: %s, errno %d; free memory %u, biggest block %u",
+             step, esp_err_to_name(err), sock_errno,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    ESP_LOGW(TAG, "https %s", s_https_err);
+}
+
+const char *https_last_error(void) { return s_https_err; }
+
 int https_post(const char *url, const char *content_type, const char *body,
                const char *extra_header_name, const char *extra_header_value,
                char *out, size_t out_size)
@@ -64,16 +79,22 @@ int https_post(const char *url, const char *content_type, const char *body,
         .buffer_size_tx = 2048,
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) return -1;
+    if (!c) {
+        https_note_error("client init failed", ESP_ERR_NO_MEM, 0);
+        return -1;
+    }
     esp_http_client_set_header(c, "Content-Type", content_type);
     if (extra_header_name) esp_http_client_set_header(c, extra_header_name, extra_header_value);
     int len = body ? (int)strlen(body) : 0;
     int status = -1;
     if (out && out_size) out[0] = 0;
-    if (esp_http_client_open(c, len) == ESP_OK &&
-        (len == 0 || esp_http_client_write(c, body, len) == len) &&
-        esp_http_client_fetch_headers(c) >= 0) {
+    esp_err_t err = esp_http_client_open(c, len);
+    if (err != ESP_OK) https_note_error("connect", err, esp_http_client_get_errno(c));
+    else if (len && esp_http_client_write(c, body, len) != len) https_note_error("send", ESP_FAIL, esp_http_client_get_errno(c));
+    else if (esp_http_client_fetch_headers(c) < 0) https_note_error("reply", ESP_FAIL, esp_http_client_get_errno(c));
+    else {
         status = esp_http_client_get_status_code(c);
+        if (status >= 300) snprintf(s_https_err, sizeof(s_https_err), "server answered HTTP %d", status);
         if (out && out_size) {
             size_t got = 0;
             int r;

@@ -301,7 +301,10 @@ static esp_err_t ntfytest_post(httpd_req_t *req)
 {
     touch();
     bool ok = ntfy_send("Smash Button", "Test alert: phone alerts are working.");
-    return send_json_msg(req, ok, ok ? "Sent. Check your phone." : "Couldn't send (no topic, or no internet).");
+    if (ok) return send_json_msg(req, true, "Sent. Check your phone.");
+    char m[220];
+    snprintf(m, sizeof(m), "Couldn't send (%s).", g_settings.ntfy_topic[0] ? https_last_error() : "no topic");
+    return send_json_msg(req, false, m);
 }
 
 static esp_err_t smash_post(httpd_req_t *req)

@@ -9,6 +9,7 @@
 #include <string.h>
 #include "config.h"
 #include "driver/gpio.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_pm.h"
@@ -196,9 +197,13 @@ void app_status_json(char *out, size_t size)
              st.known && !st.in_ad ? st.video : "", s_last_result);
     snprintf(out, size,
              "{\"version\":\"%s\",\"battery\":\"%s\",\"tv\":\"%s\",\"now\":\"%s\","
-             "\"wifi\":\"%s (%s)\",\"ntfy\":\"%s\"}",
+             "\"wifi\":\"%s (%s)\",\"ntfy\":\"%s\","
+             "\"memory\":\"%u KB free (biggest %u KB), PSRAM %u KB free\"}",
              FW_VERSION, batt, g_settings.screen_id[0] ? g_settings.screen_name : "not linked", now,
-             g_settings.wifi_ssid, ip, g_settings.ntfy_topic);
+             g_settings.wifi_ssid, ip, g_settings.ntfy_topic,
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
 }
 
 // ---- battery checks while awake -----------------------------------------------------------

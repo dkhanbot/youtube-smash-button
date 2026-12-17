@@ -28,3 +28,4 @@ esp_err_t lounge_pair(const char *code, char *err, size_t err_size);
 int https_post(const char *url, const char *content_type, const char *body,
                const char *extra_header_name, const char *extra_header_value,
                char *out, size_t out_size);
+const char *https_last_error(void);  // why the last https_post failed ("" if none yet)
