@@ -84,7 +84,7 @@ To change Wi-Fi later, hold the button for 10 seconds to start setup again.
 While the button is awake, open **http://smash-button.local** from any device on the same network.
 The page shows:
 
-- battery level, Wi-Fi signal strength and what the TV is playing
+- battery level (and whether it's charging), Wi-Fi signal strength and what the TV is playing
 - a **SMASH** button, for testing from your phone
 - **Link a TV**, to pair a different TV
 - **Timers**: the sleep timer and the minimum time between skips
@@ -99,6 +99,11 @@ The button sends messages through [ntfy](https://ntfy.sh), a free push notificat
 
 - when it wakes up, and when it goes to sleep, with the battery level
 - when the battery gets low, and again when it's very low
+- when it's plugged in and charging, and when the battery is full
+
+The board can't read its charger directly, so it goes by the battery voltage, which steps up
+about 30 mV when it's plugged in. While asleep it checks every 15 minutes, so a "charging"
+message can take up to half an hour.
 
 To get them, install the ntfy app and subscribe to the topic shown on the status page. Each button
 makes up its own random topic the first time it starts. Anyone who knows a topic can read its

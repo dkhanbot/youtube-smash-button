@@ -4,11 +4,13 @@
 //   deep sleep --press--> wake, join Wi-Fi, bind a YouTube session, do the press
 //   awake: presses are instant; after the sleep timer (status page) without one, deep sleep again
 //   low battery: the red LED flashes (the chip wakes briefly every few seconds to flash it)
+//   asleep: a short wake every CHG_CHECK_MIN minutes checks whether it's charging (see "charging")
 //   hold the button 10 s (or no settings yet): setup mode with its own Wi-Fi network
 #include <stdio.h>
 #include <string.h>
 #include "config.h"
 #include "driver/gpio.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
@@ -30,6 +32,14 @@
 static const char *TAG = "smash";
 
 RTC_DATA_ATTR static int s_alert_level;  // phone alerts already sent this discharge: 0, 1, 2
+
+// Charging guess (see "charging" below), kept through deep sleep
+typedef enum { CHG_UNKNOWN, CHG_NO, CHG_YES } chg_t;
+RTC_DATA_ATTR static int s_chg;          // chg_t
+RTC_DATA_ATTR static int s_rest_mv;      // reading at the last asleep check (0: none yet)
+RTC_DATA_ATTR static uint64_t s_rest_us; // RTC time of that check, or of falling asleep
+RTC_DATA_ATTR static bool s_full_sent;   // "charged" notice already sent for this charge
+static bool s_awake;                     // past the asleep-check path in app_main
 
 static QueueHandle_t s_press_q;
 static volatile bool s_armed = true;
@@ -111,9 +121,14 @@ static void deep_sleep(bool blink_timer)
     bool held = button_down();
     gpio_set_level(PIN_LED, 0);
     wifi_stop();
+    if (s_awake) {  // the cell rests (and its voltage creeps up) after being awake: no baseline yet
+        s_rest_mv = 0;
+        s_rest_us = esp_clk_rtc_time();
+    }
     if (!held) esp_deep_sleep_enable_gpio_wakeup(BIT64(PIN_BUTTON), ESP_GPIO_WAKEUP_GPIO_LOW);
     if (blink_timer) esp_sleep_enable_timer_wakeup((uint64_t)BLINK_PERIOD_MS * 1000);
     else if (held) esp_sleep_enable_timer_wakeup(10ULL * 1000 * 1000);  // check again later
+    else esp_sleep_enable_timer_wakeup(CHG_CHECK_MIN * 60ULL * 1000000);  // charging check
     ESP_LOGI(TAG, "deep sleep%s", blink_timer ? " (low battery blink)" : "");
     esp_deep_sleep_start();
 }
@@ -123,11 +138,78 @@ static bool batt_present(int mv) { return mv > BATT_ABSENT_MV; }
 // drain the battery); the phone alerts cover low battery instead.
 static bool batt_low(int mv) { return HAS_LED && batt_present(mv) && mv < BATT_BLINK_MV; }
 
+// ---- charging -----------------------------------------------------------------------------
+// A guess from the cell voltage (the charger has no status pin the chip can read):
+//   awake: readings every 30 s. Plugging in steps the reading up (charge current through the
+//   cell), unplugging steps it down. Both are ~30 mV, measured.
+//   asleep: a wake every CHG_CHECK_MIN minutes reads the voltage, without Wi-Fi, and compares it
+//   with the previous check. Wi-Fi comes on only to send a "charging" or "charged" notice.
+#define CHG_HIST 20  // awake readings kept, every 30 s: about 10 minutes
+static int s_hist[CHG_HIST], s_hist_n;
+static bool s_chg_notice;  // charging just started: tell the phone
+
+static void charge_set(chg_t c, const char *why)
+{
+    if (c == s_chg) return;
+    ESP_LOGI(TAG, "charging: %s (%s)", c == CHG_YES ? "yes" : "no", why);
+    s_chg = c;
+    s_chg_notice = c == CHG_YES;
+    if (c == CHG_NO) s_full_sent = false;
+}
+
+// Asleep checks and the waking press: compare with the last resting reading
+static void charge_compare(int mv, int base)
+{
+    if (!base) return;
+    if (mv - base >= CHG_RISE_MV) charge_set(CHG_YES, "rose while asleep");
+    else if (base - mv >= CHG_RISE_MV) charge_set(CHG_NO, "dropped while asleep");
+}
+
+static void charge_awake_reading(int mv)
+{
+    if (s_hist_n == CHG_HIST) memmove(s_hist, s_hist + 1, --s_hist_n * sizeof(int));
+    s_hist[s_hist_n++] = mv;
+    const int n = s_hist_n, *h = s_hist;
+    if (n >= 3) {  // a step that holds for two readings
+        int base = h[n - 3];
+        if (h[n - 2] - base >= CHG_STEP_MV && h[n - 1] - base >= CHG_STEP_MV) charge_set(CHG_YES, "stepped up");
+        if (base - h[n - 2] >= CHG_STEP_MV && base - h[n - 1] >= CHG_STEP_MV) charge_set(CHG_NO, "stepped down");
+    }
+    // The trend: first three readings against the last three. Only "charging" can come from it:
+    // the 200 mA charge barely moves the reading mid-range (measured flat for 5 minutes at 3.63 V).
+    if (n == CHG_HIST && (h[n - 1] + h[n - 2] + h[n - 3] - h[0] - h[1] - h[2]) / 3 >= CHG_TREND_MV)
+        charge_set(CHG_YES, "climbing");
+    // On a computer's USB port (not a charger) the USB link itself says it's powered
+    if (usb_serial_jtag_is_connected()) charge_set(CHG_YES, "computer USB");
+}
+
+static bool charge_full(int mv) { return s_chg == CHG_YES && mv >= BATT_FULL_MV; }
+
 static void batt_text(char *out, size_t size)
 {
     int mv = s_batt_mv;
-    if (batt_present(mv)) snprintf(out, size, "%d%% (%.2f V)", battery_percent(mv), mv / 1000.0);
-    else snprintf(out, size, "no battery (USB power), reads %.2f V", mv / 1000.0);
+    if (!batt_present(mv)) {
+        snprintf(out, size, "no battery (USB power), reads %.2f V", mv / 1000.0);
+        return;
+    }
+    const char *chg = charge_full(mv) ? "fully charged" : s_chg == CHG_YES ? "charging"
+                    : s_chg == CHG_NO ? "on battery" : "can't tell yet if it's charging";
+    snprintf(out, size, "%d%% (%.2f V), %s", battery_percent(mv), mv / 1000.0, chg);
+}
+
+// Phone notice for a charge that just started, or that just finished
+static void charge_notices(void)
+{
+    char b[72], m[160];
+    batt_text(b, sizeof(b));
+    if (s_chg_notice) {
+        snprintf(m, sizeof(m), "Plugged in and charging. Battery %s.", b);
+        if (ntfy_send("Smash Button charging", m)) s_chg_notice = false;
+    }
+    if (charge_full(s_batt_mv) && !s_full_sent) {
+        snprintf(m, sizeof(m), "Battery full (%.2f V). You can unplug it.", s_batt_mv / 1000.0);
+        if (ntfy_send("Smash Button charged", m)) s_full_sent = true;
+    }
 }
 
 // ---- the smash ----------------------------------------------------------------------------
@@ -189,7 +271,9 @@ static void do_press(int connect_wait_ms)
 
 void app_status_json(char *out, size_t size)
 {
-    char ip[20], batt[48], now[160], sig[48];
+    char ip[20], batt[72], now[160], sig[48], hist[CHG_HIST * 6 + 1] = "";
+    for (int i = 0, len = 0; i < s_hist_n; i++)
+        len += snprintf(hist + len, sizeof(hist) - len, "%s%d", i ? "," : "", s_hist[i]);
     wifi_ip(ip, sizeof(ip));
     wifi_signal(sig, sizeof(sig));
     batt_text(batt, sizeof(batt));
@@ -202,22 +286,31 @@ void app_status_json(char *out, size_t size)
              "{\"version\":\"%s\",\"battery\":\"%s\",\"tv\":\"%s\",\"now\":\"%s\","
              "\"wifi\":\"%s (%s)\",\"ntfy\":\"%s\","
              "\"memory\":\"%u KB free (biggest %u KB), PSRAM %u KB free\","
-             "\"signal\":\"%s\",\"sleep_min\":%u,\"lockout_s\":%u}",
+             "\"signal\":\"%s\",\"sleep_min\":%u,\"lockout_s\":%u,\"battery_mv\":[%s]}",
              FW_VERSION, batt, g_settings.screen_id[0] ? g_settings.screen_name : "not linked", now,
              g_settings.wifi_ssid, ip, g_settings.ntfy_topic,
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
              (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
-             sig, g_settings.sleep_min, g_settings.lockout_s);
+             sig, g_settings.sleep_min, g_settings.lockout_s, hist);
 }
 
 // ---- battery checks while awake -----------------------------------------------------------
 
+static int battery_mv_median(void)
+{
+    int a = battery_mv(), b = battery_mv(), c = battery_mv();
+    if (a > b) { int t = a; a = b; b = t; }
+    if (b > c) b = c;
+    return a > b ? a : b;
+}
+
 static void battery_check(void)
 {
-    int mv = battery_mv();
+    int mv = battery_mv_median();
     s_batt_mv = mv;
     if (!batt_present(mv)) return;
+    charge_awake_reading(mv);
     if (mv > BATT_RESET_MV) s_alert_level = 0;
     char m[96];
     if (mv < BATT_NOTIFY2_MV && s_alert_level < 2) {
@@ -263,20 +356,52 @@ static void enable_power_management(void)
 #endif
 }
 
+static void storage_init(void)
+{
+    esp_err_t e = nvs_flash_init();
+    if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nvs_flash_init();
+    }
+    settings_load();
+}
+
+// Timer wake while asleep: has it been plugged in (or finished charging)? Wi-Fi only to say so.
+static void asleep_check(int mv)
+{
+    uint64_t t = esp_clk_rtc_time();
+    if (t - s_rest_us < (CHG_CHECK_MIN * 60ULL - 30) * 1000000) return;  // a blink wake, not a check
+    int base = s_rest_mv;
+    s_rest_mv = mv;
+    s_rest_us = t;
+    if (!batt_present(mv)) return;
+    charge_compare(mv, base);
+    ESP_LOGI(TAG, "asleep check: %d mV (last check %d mV)", mv, base);
+    if (!s_chg_notice && !(charge_full(mv) && !s_full_sent)) return;
+    if (mv < BATT_CUTOFF_MV) return;
+    storage_init();
+    if (!settings_complete() || !g_settings.ntfy_topic[0]) return;
+    wifi_init();
+    if (wifi_connect(g_settings.wifi_ssid, g_settings.wifi_pass, WIFI_GIVE_UP_MS)) charge_notices();
+}
+
 void app_main(void)
 {
     esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
     power_gpio_init();
     button_init();
 
-    int mv = battery_mv();
+    int mv = battery_mv_median();
     s_batt_mv = mv;
 
     if (cause == ESP_SLEEP_WAKEUP_TIMER && !button_down()) {
-        // Low-battery blink wake: flash and go straight back to sleep, no Wi-Fi.
+        // Low-battery blink or charging check: back to sleep, Wi-Fi only for a charging notice.
         if (batt_low(mv)) led_flash(BLINK_ON_MS);
+        asleep_check(mv);
         deep_sleep(batt_low(mv));
     }
+    s_awake = true;
+    if (cause == ESP_SLEEP_WAKEUP_GPIO && batt_present(mv)) charge_compare(mv, s_rest_mv);
     if (batt_present(mv) && mv < BATT_CUTOFF_MV) {
         for (int i = 0; i < 3; i++) {
             led_flash(BLINK_ON_MS * 3);
@@ -301,12 +426,7 @@ void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    esp_err_t e = nvs_flash_init();
-    if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        nvs_flash_erase();
-        nvs_flash_init();
-    }
-    settings_load();
+    storage_init();
     wifi_init();
     ESP_LOGI(TAG, "Smash Button %s, wake cause %d, battery %d mV", FW_VERSION, cause, mv);
 
@@ -327,13 +447,13 @@ void app_main(void)
     if (pressed) do_press(15000);  // the press that woke us: allow time to connect
     {
         // Phone notice that it's awake (after the waking press, so it never delays a skip)
-        char b[48], m[128];
+        char b[72], m[160];
         batt_text(b, sizeof(b));
         const char *why = cause == ESP_SLEEP_WAKEUP_GPIO ? "Woke up from a button press"
                         : esp_reset_reason() == ESP_RST_SW ? "Restarted (firmware update)"
                         : "Powered on";
         snprintf(m, sizeof(m), "%s. Battery %s.", why, b);
-        ntfy_send("Smash Button awake", m);
+        if (ntfy_send("Smash Button awake", m)) s_chg_notice = false;  // it already says "charging"
     }
 
     int64_t last_press = now_ms(), last_batt = now_ms(), last_blink = 0;
@@ -344,8 +464,9 @@ void app_main(void)
             last_press = now_ms();
         }
         int64_t t = now_ms();
-        if (t - last_batt > 60000) {
+        if (t - last_batt >= 30000) {
             battery_check();
+            charge_notices();
             last_batt = t;
         }
         if (batt_low(s_batt_mv) && t - last_blink >= BLINK_PERIOD_MS) {
@@ -355,7 +476,7 @@ void app_main(void)
         int64_t idle_since = last_press;
         if (web_last_activity_us() / 1000 > idle_since) idle_since = web_last_activity_us() / 1000;
         if (t - idle_since > g_settings.sleep_min * 60000LL && !web_busy()) {
-            char b[48], m[128];
+            char b[72], m[160];
             batt_text(b, sizeof(b));
             snprintf(m, sizeof(m), "No presses for %d minutes. Battery %s. Press the button to wake it.",
                      g_settings.sleep_min, b);

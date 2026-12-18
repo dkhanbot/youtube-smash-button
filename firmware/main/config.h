@@ -1,7 +1,7 @@
 // Pins and tuning for the smash button. Board: Seeed XIAO ESP32-C5.
 #pragma once
 
-#define FW_VERSION        "0.1.8"
+#define FW_VERSION        "0.1.9"
 #define HOSTNAME          "smash-button"   // http://smash-button.local, and the name the router sees
 
 // Pins (XIAO label -> ESP32-C5 GPIO, per Seeed's pin map)
@@ -26,3 +26,11 @@
 #define BATT_RESET_MV     3900   // charged again: re-arm alerts
 #define BLINK_PERIOD_MS   4000
 #define BLINK_ON_MS       30
+
+// Charging guess. The charger has no status pin the chip can read, so it goes by the voltage:
+// plugging in steps it up ~30 mV (measured), unplugging steps it down; charging is 200 mA.
+#define BATT_FULL_MV      4150   // charging and at least this: full
+#define CHG_STEP_MV       20     // awake: a step this big between readings = plugged in / unplugged (~30 measured)
+#define CHG_TREND_MV      8      // awake: a climb this big over the last ~10 minutes = charging
+#define CHG_RISE_MV       15     // asleep: a change this big between checks = plugged in / unplugged
+#define CHG_CHECK_MIN     15     // asleep: wake this often to read the voltage (no Wi-Fi)
