@@ -242,13 +242,17 @@ static result_t smash(int connect_wait_ms)
     tv_state_t st;
     lounge_get_state(&st);
 
-    if (st.known && st.in_ad) {
-        if (!st.ad_skippable) return R_UNSKIPPABLE;
-        if (!st.skip_enabled && !wait_bit(LOUNGE_SKIP_ENABLED, deadline)) return R_SKIP_NOT_READY;
+    if (st.known && st.in_ad && st.ad_skippable && st.skip_enabled) {
         xEventGroupClearBits(ev, LOUNGE_AD_ENDED);
         if (lounge_command("skipAd") != ESP_OK) return R_OFFLINE;
-        return wait_bit(LOUNGE_AD_ENDED, deadline) ? R_AD_SKIPPED : R_NO_CONFIRM;
+        if (wait_bit(LOUNGE_AD_ENDED, now_ms() + 2000)) return R_AD_SKIPPED;
+        // Dec 24, 2026: the TV answered skipAd with HTTP 200 and kept playing the ad, while "next"
+        // still worked during the ad. So when skipAd doesn't take, skip the video instead.
+        ESP_LOGW(TAG, "skipAd ignored: sending next");
+        deadline = now_ms() + LOCKOUT_MS;
     }
+    // Not an ad, or an ad without a usable Skip: "next" moves on (it works during ads too)
+    xEventGroupClearBits(ev, LOUNGE_VIDEO_CHANGED);
     if (lounge_command("next") != ESP_OK) return R_OFFLINE;
     return wait_bit(LOUNGE_VIDEO_CHANGED, deadline) ? R_SKIPPED : R_NO_CONFIRM;
 }
