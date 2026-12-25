@@ -9,6 +9,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lounge_parse.h"
@@ -33,6 +34,8 @@ static tv_state_t s_tv;
 static lp_parser_t s_parser;      // used only by the session task
 static unsigned s_frame_flags;    // tv_apply flags gathered over one frame
 static esp_http_client_handle_t s_cmd;  // reused for commands: keeps the TLS connection warm
+#define LOUNGE_KICK BIT7          // internal: drop this session and bind a fresh one now
+static int64_t s_bound_us;        // when the current session was bound
 
 static size_t url_encode(char *dst, size_t size, const char *src)
 {
@@ -226,7 +229,7 @@ static int poll_once(void)
         .url = url,
         .method = HTTP_METHOD_GET,
         .crt_bundle_attach = esp_crt_bundle_attach,
-        .timeout_ms = 90000,
+        .timeout_ms = 10000,
         .buffer_size = 2048,
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
@@ -236,12 +239,24 @@ static int poll_once(void)
     if (esp_http_client_open(c, 0) == ESP_OK && esp_http_client_fetch_headers(c) >= 0) {
         int st = esp_http_client_get_status_code(c);
         if (st == 200) {
+            // Short reads, so a request for a fresh session (lounge_reconnect) is noticed within
+            // a second instead of when the server ends the poll. 90 s of silence: connection dead.
+            esp_http_client_set_timeout_ms(c, 1000);
             char buf[1024];
-            int r;
-            while ((r = esp_http_client_read(c, buf, sizeof(buf))) > 0) {
-                lp_feed(&s_parser, buf, (size_t)r, on_event, NULL);
+            int64_t last_data = esp_timer_get_time();
+            for (;;) {
+                int r = esp_http_client_read(c, buf, sizeof(buf));
+                if (r > 0) {
+                    lp_feed(&s_parser, buf, (size_t)r, on_event, NULL);
+                    last_data = esp_timer_get_time();
+                } else if (r == -ESP_ERR_HTTP_EAGAIN) {
+                    if (xEventGroupGetBits(s_ev) & LOUNGE_KICK) { result = 1; break; }
+                    if (esp_timer_get_time() - last_data > 90LL * 1000000) { result = 2; break; }
+                } else {
+                    result = r == 0 ? 0 : 2;
+                    break;
+                }
             }
-            result = r == 0 ? 0 : 2;
         } else {
             ESP_LOGW(TAG, "long-poll HTTP %d: rebinding", st);
             result = 1;
@@ -258,6 +273,7 @@ static void set_bound(bool b)
     if (b) {
         S.rid = 2;
         S.ofs = 0;
+        s_bound_us = esp_timer_get_time();
     }
     xSemaphoreGive(s_lock);
     if (b) xEventGroupSetBits(s_ev, LOUNGE_READY);
@@ -270,13 +286,17 @@ static void session_task(void *arg)
     int backoff_ms = 1000;
     for (;;) {
         if (!S.bound) {
+            xEventGroupClearBits(s_ev, LOUNGE_KICK);
             if (g_settings.screen_id[0] && refresh_token() && session_bind()) {
                 ESP_LOGI(TAG, "session bound");
+                xEventGroupClearBits(s_ev, LOUNGE_KICK);  // this one is fresh: requests made during the bind are met
                 set_bound(true);
                 backoff_ms = 1000;
             } else {
-                vTaskDelay(pdMS_TO_TICKS(backoff_ms));
-                if (backoff_ms < 30000) backoff_ms *= 2;
+                // wait, but wake at once for lounge_reconnect (a press, a new TV, Wi-Fi back)
+                if (xEventGroupWaitBits(s_ev, LOUNGE_KICK, pdFALSE, pdFALSE, pdMS_TO_TICKS(backoff_ms)) & LOUNGE_KICK)
+                    backoff_ms = 1000;
+                else if (backoff_ms < 30000) backoff_ms *= 2;
                 continue;
             }
         }
@@ -297,6 +317,18 @@ void lounge_start(void)
 }
 
 EventGroupHandle_t lounge_events(void) { return s_ev; }
+
+void lounge_reconnect(void)
+{
+    if (!s_ev) return;  // not started yet
+    set_bound(false);
+    xEventGroupSetBits(s_ev, LOUNGE_KICK);
+}
+
+int64_t lounge_session_age_ms(void)
+{
+    return (xEventGroupGetBits(s_ev) & LOUNGE_READY) ? (esp_timer_get_time() - s_bound_us) / 1000 : -1;
+}
 
 void lounge_get_state(tv_state_t *out)
 {
@@ -353,7 +385,7 @@ esp_err_t lounge_command(const char *cmd)
     if (st < 0) st = send_once(url, body);  // one retry on a fresh connection
     free(url);
     ESP_LOGI(TAG, "%s -> HTTP %d", cmd, st);
-    if (st == 400 || st == 404 || st == 410) set_bound(false);
+    if (st < 0 || st == 400 || st == 404 || st == 410) lounge_reconnect();  // next press gets a fresh one
     return st == 200 ? ESP_OK : ESP_FAIL;
 }
 
@@ -386,7 +418,7 @@ esp_err_t lounge_pair(const char *code, char *err, size_t err_size)
                 sizeof(g_settings.screen_name));
         settings_save();
         ESP_LOGI(TAG, "paired with '%s'", g_settings.screen_name);
-        if (s_lock) set_bound(false);  // rebind to the new TV
+        lounge_reconnect();  // bind to the new TV now
         ret = ESP_OK;
     } else if (st < 0) {
         snprintf(err, err_size, "Couldn't reach YouTube. Check the Wi-Fi has internet.");

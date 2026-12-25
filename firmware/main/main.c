@@ -235,9 +235,13 @@ static bool wait_bit(EventBits_t bit, int64_t deadline_ms)
 static result_t smash(int connect_wait_ms)
 {
     EventGroupHandle_t ev = lounge_events();
+    // Dec 24, 2026: a session bound for a while went stale (commands got HTTP 200, the TV did
+    // nothing) while every fresh one worked, the Mac tool's included. So a press on a session
+    // older than 30 s binds a fresh one first (~2 s).
+    if (lounge_session_age_ms() < 0 || lounge_session_age_ms() > 30000) lounge_reconnect();
     if (!wait_bit(LOUNGE_READY, now_ms() + connect_wait_ms)) return R_OFFLINE;
-    int64_t deadline = now_ms() + LOCKOUT_MS;
     wait_bit(LOUNGE_STATE_KNOWN, now_ms() + STATE_WAIT_MS);  // else: fall back to a plain skip
+    int64_t deadline = now_ms() + LOCKOUT_MS;
     xEventGroupClearBits(ev, LOUNGE_VIDEO_CHANGED | LOUNGE_AD_ENDED | LOUNGE_SKIP_ENABLED);
     tv_state_t st;
     lounge_get_state(&st);
@@ -464,7 +468,7 @@ void app_main(void)
     for (;;) {
         int dummy;
         if (xQueueReceive(s_press_q, &dummy, pdMS_TO_TICKS(500))) {
-            do_press(LOCKOUT_MS);
+            do_press(15000);  // may bind a fresh session first
             last_press = now_ms();
         }
         int64_t t = now_ms();

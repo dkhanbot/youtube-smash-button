@@ -6,6 +6,7 @@
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "config.h"
+#include "lounge.h"
 #include "mdns.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -27,6 +28,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         esp_netif_create_ip6_linklocal(s_sta);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(s_ev, GOT_IP);
+        lounge_reconnect();  // after a Wi-Fi drop the old connections are dead (no-op at start-up)
     }
 }
 

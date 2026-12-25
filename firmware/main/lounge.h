@@ -2,6 +2,7 @@
 // TV's events on a long-poll, and sends commands over a reused HTTPS connection.
 #pragma once
 #include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -17,6 +18,8 @@ void lounge_start(void);                     // after Wi-Fi is up; runs in its o
 EventGroupHandle_t lounge_events(void);
 void lounge_get_state(tv_state_t *out);
 esp_err_t lounge_command(const char *cmd);   // "next", "skipAd", "pause", ...
+void lounge_reconnect(void);                 // drop the session and bind a fresh one now
+int64_t lounge_session_age_ms(void);        // age of the bound session, -1 if none
 
 // Pair with a "Link with TV code" code (digits; spaces/dashes ignored). On success fills
 // screen_id / screen_name in g_settings and saves them. Needs internet; can run before
